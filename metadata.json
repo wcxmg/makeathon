@@ -1,0 +1,6 @@
+{
+  "name": "Virtual Cycle Simulator",
+  "description": "Велотренажерге арналған интерактивті ойын-симулятор. Парк, тау және қала локацияларында велосипед теуіп, монеталар жинаңыз.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
