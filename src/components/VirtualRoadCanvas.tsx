@@ -24,8 +24,8 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
   // Player state: bike position is permanently centered at 0 to fulfill the user request
   // ("велосипед бір орында ортада тұра берсін, тек дөңгелегі айналса жеткілікті")
   const playerX = 0; 
-  const [coins, setCoins] = useState<GameCoin[]>([]);
-  const [decorations, setDecorations] = useState<SideDecor[]>([]);
+  const coinsRef = useRef<GameCoin[]>([]);
+  const decorationsRef = useRef<SideDecor[]>([]);
   
   // Road bend variables for curve simulation
   const roadCurveRef = useRef<number>(0);
@@ -46,7 +46,7 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
         scale: 0.7 + Math.random() * 0.8,
       });
     }
-    setDecorations(newDecor);
+    decorationsRef.current = newDecor;
 
     // Initial coins are aligned on the center path (x: 0) so the centered stationary bike can always collect them
     const initialCoins: GameCoin[] = [];
@@ -59,7 +59,7 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
         angle: Math.random() * Math.PI * 2,
       });
     }
-    setCoins(initialCoins);
+    coinsRef.current = initialCoins;
   }, [locationId]);
 
   function getRandomDecorType(loc: LocationId): 'tree' | 'rock' | 'building' | 'cactus' | 'flower' | 'shrub' {
@@ -93,69 +93,63 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
       if (speedScale < 0.05) speedScale = 0;
 
       // 1. Update Coins Depth & Spin
-      setCoins(prevCoins => {
-        let coinUpdated = prevCoins.map(coin => {
-          if (coin.collected) return coin;
-          
-          // Speed up progress as z increases (simulates realistic perspective warp)
-          const zSpeed = (0.05 + coin.z * 0.18) * speedScale * dt * 3.8;
-          const nextZ = coin.z + zSpeed;
-          const nextAngle = (coin.angle + 4 * dt) % (Math.PI * 2);
+      let coinUpdated = coinsRef.current.map(coin => {
+        if (coin.collected) return coin;
+        
+        // Speed up progress as z increases (simulates realistic perspective warp)
+        const zSpeed = (0.05 + coin.z * 0.18) * speedScale * dt * 3.8;
+        const nextZ = coin.z + zSpeed;
+        const nextAngle = (coin.angle + 4 * dt) % (Math.PI * 2);
 
-          // Check hit detection when coin arrives near the cyclist (z is close to 1)
-          if (nextZ >= 0.84 && nextZ <= 0.96) {
-            // Since player is always centered (x: 0), hit check is very clean
-            const laneDifference = Math.abs(coin.x - playerX);
-            if (laneDifference < 0.35) {
-              // Collected coin!
-              sfx.playCoinSound();
-              onCoinCollected();
-              return { ...coin, z: nextZ, collected: true, angle: nextAngle };
-            }
+        // Check hit detection when coin arrives near the cyclist (z is close to 1)
+        if (nextZ >= 0.84 && nextZ <= 0.96) {
+          // Since player is always centered (x: 0), hit check is very clean
+          const laneDifference = Math.abs(coin.x - playerX);
+          if (laneDifference < 0.35) {
+            // Collected coin!
+            sfx.playCoinSound();
+            onCoinCollected();
+            return { ...coin, z: nextZ, collected: true, angle: nextAngle };
           }
-
-          return { ...coin, z: nextZ, angle: nextAngle };
-        });
-
-        // Discard old, missed or collected coins, and respawn
-        coinUpdated = coinUpdated.filter(c => c.z < 1.05 && !c.collected);
-
-        // Fill up to always maintain 3 coins on the horizon
-        while (coinUpdated.length < 3) {
-          coinUpdated.push({
-            id: `coin-${Date.now()}-${Math.random()}`,
-            z: 0.04 + Math.random() * 0.08, // spawning at far horizon
-            x: 0, // Perfectly aligned on center so stationary trainer can collect!
-            collected: false,
-            angle: Math.random() * Math.PI * 2,
-          });
         }
 
-        return coinUpdated;
+        return { ...coin, z: nextZ, angle: nextAngle };
       });
+
+      // Discard old, missed or collected coins, and respawn
+      coinUpdated = coinUpdated.filter(c => c.z < 1.05 && !c.collected);
+
+      // Fill up to always maintain 3 coins on the horizon
+      while (coinUpdated.length < 3) {
+        coinUpdated.push({
+          id: `coin-${Date.now()}-${Math.random()}`,
+          z: 0.04 + Math.random() * 0.08, // spawning at far horizon
+          x: 0, // Perfectly aligned on center so stationary trainer can collect!
+          collected: false,
+          angle: Math.random() * Math.PI * 2,
+        });
+      }
+      coinsRef.current = coinUpdated;
 
       // 2. Update Side Decorations
-      setDecorations(prevDecs => {
-        let decsUpdated = prevDecs.map(dec => {
-          const zSpeed = (0.05 + dec.z * 0.18) * speedScale * dt * 3.8;
-          return { ...dec, z: dec.z + zSpeed };
-        });
-
-        // Filter out completed ones and respawn
-        decsUpdated = decsUpdated.filter(d => d.z < 1.1);
-
-        while (decsUpdated.length < 15) {
-          decsUpdated.push({
-            id: `decor-${Date.now()}-${Math.random()}`,
-            z: 0.0,
-            x: Math.random() > 0.5 ? 1.35 + Math.random() * 1.4 : -1.35 - Math.random() * 1.4,
-            type: getRandomDecorType(locationId),
-            scale: 0.7 + Math.random() * 0.8,
-          });
-        }
-
-        return decsUpdated;
+      let decsUpdated = decorationsRef.current.map(dec => {
+        const zSpeed = (0.05 + dec.z * 0.18) * speedScale * dt * 3.8;
+        return { ...dec, z: dec.z + zSpeed };
       });
+
+      // Filter out completed ones and respawn
+      decsUpdated = decsUpdated.filter(d => d.z < 1.1);
+
+      while (decsUpdated.length < 15) {
+        decsUpdated.push({
+          id: `decor-${Date.now()}-${Math.random()}`,
+          z: 0.0,
+          x: Math.random() > 0.5 ? 1.35 + Math.random() * 1.4 : -1.35 - Math.random() * 1.4,
+          type: getRandomDecorType(locationId),
+          scale: 0.7 + Math.random() * 0.8,
+        });
+      }
+      decorationsRef.current = decsUpdated;
 
       // 3. Render Canvas Frame
       drawFrame(now);
@@ -609,7 +603,7 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
       }
 
       // --- SCENERY OBJECTS WITH HIGH QUALITY GRADIENTS ---
-      const sortedDecs = [...decorations].sort((a, b) => a.z - b.z);
+      const sortedDecs = [...decorationsRef.current].sort((a, b) => a.z - b.z);
       sortedDecs.forEach(dec => {
         const depthCurve = dec.z * dec.z;
         const currentY = horizonY + depthCurve * (H - horizonY);
@@ -773,7 +767,7 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
       });
 
       // --- REAL TIME GOLDEN PROGRESS COINS ---
-      coins.forEach(coin => {
+      coinsRef.current.forEach(coin => {
         if (coin.collected) return;
 
         const depthCurve = coin.z * coin.z;
@@ -1309,7 +1303,7 @@ export const VirtualRoadCanvas: React.FC<VirtualRoadCanvasProps> = ({
       cancelAnimationFrame(animationFrameId);
       window.removeEventListener('resize', resizeCanvas);
     };
-  }, [locationId, speed, cadence, coins, decorations, pedalPhase]);
+  }, [locationId, speed, cadence, pedalPhase, onCoinCollected]);
 
   return (
     <div className="relative w-full h-full bg-slate-950 flex flex-col overflow-hidden select-none">

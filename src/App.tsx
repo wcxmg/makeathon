@@ -20,7 +20,11 @@ import {
   History,
   CheckCircle,
   TrendingUp,
-  Coins
+  Coins,
+  Wifi,
+  WifiOff,
+  Database,
+  RefreshCw
 } from 'lucide-react';
 
 const formatTime = (totalSeconds: number): string => {
@@ -68,6 +72,20 @@ export default function App() {
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [autoSteer, setAutoSteer] = useState<boolean>(true);
+
+  // ThingSpeak IoT State variables:
+  const [useThingSpeak, setUseThingSpeak] = useState<boolean>(false);
+  const [tsChannelId, setTsChannelId] = useState<string>('3393260');
+  const [tsReadKey, setTsReadKey] = useState<string>('K5I87EWXTJUHTADO');
+  const [tsWriteKey] = useState<string>('77ELXU9Z5LBAKZBP');
+  const [tsInterval, setTsInterval] = useState<number>(3); // seconds
+  const [tsSpeedMultiplier, setTsSpeedMultiplier] = useState<number>(0.1); // default to 0.1 because raw speed reads in graph go up to 800
+  const [tsSyncMode, setTsSyncMode] = useState<'speed_only' | 'full'>('speed_only');
+  const [tsConnectionStatus, setTsConnectionStatus] = useState<'disconnected' | 'connecting' | 'connected' | 'error'>('disconnected');
+  const [tsErrorMessage, setTsErrorMessage] = useState<string>('');
+  const [tsFeeds, setTsFeeds] = useState<any[]>([]);
+  const [tsLastFetched, setTsLastFetched] = useState<string>('');
+  const [tsIsManuallyChecking, setTsIsManuallyChecking] = useState<boolean>(false);
   
   // Sports Statistics & Analytic History:
   const [workoutHistory, setWorkoutHistory] = useState<SavedWorkout[]>(() => {
@@ -186,7 +204,12 @@ export default function App() {
 
       if (isPlaying) {
         // Retrieve current live cadence matching selected mode
-        const currentCadence = autoGlide ? targetCadenceSlider : Math.round(manualMomentum);
+        let currentCadence = autoGlide ? targetCadenceSlider : Math.round(manualMomentum);
+        if (useThingSpeak && tsFeeds.length > 0) {
+          const latestFeed = tsFeeds[tsFeeds.length - 1];
+          const rawSpeed = parseFloat(latestFeed.field1 || '0');
+          currentCadence = Math.round(rawSpeed * tsSpeedMultiplier);
+        }
         lastCadenceRef.current = currentCadence;
 
         // Advance visual physical pedal crank phase
@@ -221,7 +244,7 @@ export default function App() {
 
     animId = requestAnimationFrame(frameTick);
     return () => cancelAnimationFrame(animId);
-  }, [isPlaying, autoGlide, targetCadenceSlider, manualMomentum, stats.resistance]);
+  }, [isPlaying, autoGlide, targetCadenceSlider, manualMomentum, stats.resistance, useThingSpeak, tsFeeds, tsSpeedMultiplier]);
 
   // Standard second-by-second physiological metrics update loop
   useEffect(() => {
@@ -230,8 +253,21 @@ export default function App() {
     if (isPlaying) {
       workoutTimer = setInterval(() => {
         setStats(prev => {
+          // If in full TS IoT sync mode, we rely on API fetches to update stats, but we still increment session time here:
+          if (useThingSpeak && tsSyncMode === 'full') {
+            return {
+              ...prev,
+              time: prev.time + 1
+            };
+          }
+
           // Calculate live Cadence
-          const liveCadence = autoGlide ? targetCadenceSlider : Math.round(manualMomentum);
+          let liveCadence = autoGlide ? targetCadenceSlider : Math.round(manualMomentum);
+          if (useThingSpeak && tsFeeds.length > 0) {
+            const latestFeed = tsFeeds[tsFeeds.length - 1];
+            const rawSpeed = parseFloat(latestFeed.field1 || '0');
+            liveCadence = Math.round(rawSpeed * tsSpeedMultiplier);
+          }
           
           if (liveCadence <= 0) {
             // Heart rate cools down slowly to resting pulse
@@ -278,7 +314,73 @@ export default function App() {
     }
 
     return () => clearInterval(workoutTimer);
-  }, [isPlaying, autoGlide, targetCadenceSlider, manualMomentum]);
+  }, [isPlaying, autoGlide, targetCadenceSlider, manualMomentum, useThingSpeak, tsFeeds, tsSyncMode, tsSpeedMultiplier]);
+
+  // Fetch ThingSpeak raw feeds periodically
+  const fetchThingSpeakData = async () => {
+    if (!tsChannelId || !tsReadKey) return;
+    try {
+      setTsConnectionStatus('connecting');
+      const url = `https://api.thingspeak.com/channels/${tsChannelId}/feeds.json?api_key=${tsReadKey}&results=5`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        throw new Error(`Байланысу қателігі: ${res.status} ${res.statusText}`);
+      }
+      const data = await res.json();
+      if (data && data.feeds && data.feeds.length > 0) {
+        setTsFeeds(data.feeds);
+        setTsConnectionStatus('connected');
+        setTsLastFetched(new Date().toLocaleTimeString('kk-KZ'));
+        setTsErrorMessage('');
+        
+        // Process latest record
+        const latest = data.feeds[data.feeds.length - 1];
+        const rawSpeed = parseFloat(latest.field1) || 0;
+        const rawDistance = parseFloat(latest.field2) || 0;
+        const rawCalories = parseFloat(latest.field3) || 0;
+        const rawPulses = parseFloat(latest.field4) || 0;
+        
+        const mappedCadence = Math.round(rawSpeed * tsSpeedMultiplier);
+        
+        // If full sync is selected, rewrite overall active stats with imported sensor readings
+        if (tsSyncMode === 'full') {
+          setStats(prev => ({
+            ...prev,
+            cadence: mappedCadence,
+            speed: mappedCadence * (0.2 + (prev.resistance * 0.015)),
+            distance: rawDistance > 0 ? rawDistance : prev.distance,
+            calories: rawCalories > 0 ? rawCalories : prev.calories,
+            heartRate: rawPulses > 0 && rawPulses < 220 ? Math.round(rawPulses) : prev.heartRate,
+            watts: Math.round(mappedCadence * (0.55 + prev.resistance * 0.25))
+          }));
+        }
+      } else {
+        throw new Error('Арна бос немесе деректер жоқ.');
+      }
+    } catch (e: any) {
+      console.error('ThingSpeak fetch Error:', e);
+      setTsConnectionStatus('error');
+      setTsErrorMessage(e.message || 'Байланысу мүмкін емес');
+    }
+  };
+
+  // ThingSpeak Polling Scheduler
+  useEffect(() => {
+    let intervalId: NodeJS.Timeout | null = null;
+    if (useThingSpeak && isPlaying) {
+      // Fetch immediately
+      fetchThingSpeakData();
+      // Regular polling interval
+      intervalId = setInterval(() => {
+        fetchThingSpeakData();
+      }, tsInterval * 1000);
+    } else {
+      setTsConnectionStatus('disconnected');
+    }
+    return () => {
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [useThingSpeak, tsChannelId, tsReadKey, isPlaying, tsInterval, tsSpeedMultiplier, tsSyncMode]);
 
   // Switch Locations Sequence IMMEDIATELY (no delay countdown screen overlay!)
   const triggerLocationTransitionImmediate = () => {
@@ -764,6 +866,338 @@ export default function App() {
 
           </footer>
 
+        </section>
+
+        {/* 3.5 IoT THINGSPEAK REAL-TIME SENSOR CONTROL BOARD (Жаңа IoT сенсорлар интеграциясы бөлімі) */}
+        <section className="w-full bg-slate-950 border-t border-slate-900 p-6 flex flex-col gap-6" id="thingspeak-iot-board">
+          <div className="flex flex-col md:flex-row md:items-center justify-between border-b border-slate-900 pb-4 gap-4">
+            <div className="flex items-center gap-2.5">
+              <div className="p-2 bg-emerald-500/10 border border-emerald-500/20 rounded-lg text-emerald-400">
+                <Database className="w-5 h-5 shadow-[0_0_10px_rgba(16,185,129,0.2)] animate-pulse" />
+              </div>
+              <div>
+                <h3 className="font-extrabold text-sm tracking-wider uppercase text-slate-100 font-sans">
+                  ThingSpeak IoT Велотренажер Интеграциясы Бөлімі
+                </h3>
+                <p className="text-[10px] text-slate-500 font-mono mt-0.5 uppercase">
+                  Арна ID: {tsChannelId} • Картадағы Велосипедті физикалық сенсорлармен қозғалту
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-3">
+              {/* Toggle Button for ThingSpeak IoT */}
+              <div className="flex items-center gap-2 bg-slate-900/60 border border-slate-800/80 px-3.5 py-1.5 rounded-xl">
+                <span className="text-[10px] font-mono text-slate-400 font-bold uppercase">IoT ЖЕЛІСІН ҚОСУ:</span>
+                <button
+                  onClick={() => {
+                    sfx.playClick();
+                    setUseThingSpeak(!useThingSpeak);
+                  }}
+                  className={`px-3 py-1 rounded-lg text-xs font-black uppercase transition-all duration-150 cursor-pointer ${
+                    useThingSpeak 
+                      ? 'bg-emerald-500 text-slate-950 shadow-[0_0_12px_rgba(16,185,129,0.25)]' 
+                      : 'bg-slate-800 text-slate-400 border border-slate-700/50 hover:bg-slate-700 hover:text-white'
+                  }`}
+                  id="thingspeak-toggle"
+                >
+                  {useThingSpeak ? 'Қосулы (ON)' : 'Өшірулі (OFF)'}
+                </button>
+              </div>
+              
+              {/* Status indicator lamp */}
+              <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border font-mono text-[10px] uppercase font-bold transition-all ${
+                tsConnectionStatus === 'connected'
+                  ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                  : tsConnectionStatus === 'connecting'
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-400 animate-pulse'
+                  : tsConnectionStatus === 'error'
+                  ? 'bg-rose-500/10 border-rose-500/30 text-rose-400'
+                  : 'bg-slate-900 border-slate-800 text-slate-500'
+              }`}>
+                <span className={`w-2 h-2 rounded-full ${
+                  tsConnectionStatus === 'connected' ? 'bg-emerald-400 animate-ping' :
+                  tsConnectionStatus === 'connecting' ? 'bg-amber-400' :
+                  tsConnectionStatus === 'error' ? 'bg-rose-400 animate-pulse' :
+                  'bg-slate-600'
+                }`}></span>
+                <span>
+                  {tsConnectionStatus === 'connected' && 'Байланыс Сәтті'}
+                  {tsConnectionStatus === 'connecting' && 'Жүктелуде...'}
+                  {tsConnectionStatus === 'error' && 'Қате орын алды'}
+                  {tsConnectionStatus === 'disconnected' && 'Күту режимі'}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Dynamic Panels */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            {/* SEC 1: SETTINGS & TUNING (4-cols width) */}
+            <div className="lg:col-span-4 bg-slate-900/25 border border-slate-900/60 rounded-xl p-5 space-y-4">
+              <h4 className="text-[10px] text-slate-400 uppercase tracking-widest font-mono font-black border-b border-slate-900 pb-2">
+                ⚙️ IoT Параметрлерін теңшеу (Setup)
+              </h4>
+
+              {/* Inputs: Channel ID */}
+              <div className="space-y-1.5">
+                <label className="text-[10px] text-slate-500 font-mono uppercase block">Арна ID (Channel ID):</label>
+                <input
+                  type="text"
+                  value={tsChannelId}
+                  onChange={(e) => setTsChannelId(e.target.value)}
+                  placeholder="3393260"
+                  className="w-full bg-slate-950 border border-slate-900 text-slate-100 font-mono text-xs p-2 rounded-lg focus:border-emerald-500 focus:outline-none"
+                  id="ts-channel-input"
+                />
+              </div>
+
+              {/* Read API Key */}
+              <div className="space-y-1.5">
+                <label className="text-[10px] text-slate-500 font-mono uppercase block">Оқу API Кілт (Read API Key):</label>
+                <input
+                  type="text"
+                  value={tsReadKey}
+                  onChange={(e) => setTsReadKey(e.target.value)}
+                  placeholder="K5I87EWXTJUHTADO"
+                  className="w-full bg-slate-950 border border-slate-900 text-slate-100 font-mono text-xs p-2 rounded-lg focus:border-emerald-500 focus:outline-none"
+                  id="ts-read-key-input"
+                />
+              </div>
+
+              {/* Toggle Modes: Speed Only vs Full Sync */}
+              <div className="space-y-1.5">
+                <label className="text-[10px] text-slate-500 font-mono uppercase block">Синхрондау тәсілі (Sync Mode):</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    onClick={() => { sfx.playClick(); setTsSyncMode('speed_only'); }}
+                    className={`py-1.5 px-2 rounded-lg text-[10px] uppercase font-bold font-mono border transition-all cursor-pointer ${
+                      tsSyncMode === 'speed_only'
+                        ? 'bg-emerald-500/10 border-emerald-400 text-emerald-400 font-extrabold'
+                        : 'bg-slate-950 border-slate-900 text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    Тек Жылдамдық {tsSyncMode === 'speed_only' ? '✓' : ''}
+                  </button>
+                  <button
+                    onClick={() => { sfx.playClick(); setTsSyncMode('full'); }}
+                    className={`py-1.5 px-2 rounded-lg text-[10px] uppercase font-bold font-mono border transition-all cursor-pointer ${
+                      tsSyncMode === 'full'
+                        ? 'bg-cyan-500/10 border-cyan-400 text-cyan-400 font-extrabold'
+                        : 'bg-slate-950 border-slate-900 text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    Толық Синхронды {tsSyncMode === 'full' ? '✓' : ''}
+                  </button>
+                </div>
+              </div>
+
+              {/* Multiplier Slider */}
+              <div className="space-y-1.5">
+                <div className="flex justify-between items-center text-[10px] font-mono text-slate-500">
+                  <span>ЖЫЛДАМДЫҚ КОЭФФИЦИЕНТІ:</span>
+                  <span className="text-emerald-400 font-bold">{tsSpeedMultiplier.toFixed(2)}x</span>
+                </div>
+                <input
+                  type="range"
+                  min="0.01"
+                  max="1.50"
+                  step="0.05"
+                  value={tsSpeedMultiplier}
+                  onChange={(e) => setTsSpeedMultiplier(Number(e.target.value))}
+                  className="w-full h-1 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-emerald-500"
+                  id="ts-multiplier-range"
+                />
+                <span className="text-[9px] text-slate-500 font-mono block leading-normal pt-1">
+                  * Егер ThingSpeak арнаңыздағы Speed (field1) мәндері (мысалы 500) тым жылдам болса, осы коэффициентті азайтыңыз (мысалы 0.1x қою арқылы ~50 RPM айналуды аласыз).
+                </span>
+              </div>
+
+              {/* Poll delay options & Manual refresh */}
+              <div className="flex items-center justify-between gap-4 pt-3 border-t border-slate-900">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[10px] text-slate-500 font-mono">ЖИІЛІК (POLL):</span>
+                  <select
+                    value={tsInterval}
+                    onChange={(e) => setTsInterval(Number(e.target.value))}
+                    className="bg-slate-950 border border-slate-900 text-slate-300 font-mono text-[10px] p-1 rounded focus:outline-none"
+                  >
+                    <option value={2}>2 сек</option>
+                    <option value={3}>3 сек</option>
+                    <option value={5}>5 сек</option>
+                    <option value={10}>10 сек</option>
+                  </select>
+                </div>
+
+                <button
+                  onClick={async () => {
+                    sfx.playClick();
+                    setTsIsManuallyChecking(true);
+                    await fetchThingSpeakData();
+                    setTimeout(() => setTsIsManuallyChecking(false), 500);
+                  }}
+                  disabled={tsIsManuallyChecking}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded-lg text-[10px] uppercase font-mono font-bold transition disabled:opacity-50 cursor-pointer"
+                  id="ts-force-sync"
+                >
+                  <RefreshCw className={`w-3 h-3 ${tsIsManuallyChecking ? 'animate-spin' : ''}`} />
+                  <span>Жаңарту (Sync)</span>
+                </button>
+              </div>
+            </div>
+
+            {/* SEC 2: LIVE TELEMETRY DASH CARDS (8-cols width) */}
+            <div className="lg:col-span-8 flex flex-col gap-4">
+              
+              {/* Live Indicator Alert if disconnect */}
+              {!useThingSpeak ? (
+                <div className="flex-1 border border-dashed border-slate-900/80 rounded-xl p-8 flex flex-col items-center justify-center text-center text-slate-500 bg-slate-900/10 min-h-[280px]">
+                  <WifiOff className="w-10 h-10 text-slate-600 mb-2 animate-pulse" />
+                  <p className="text-xs text-slate-300 font-sans font-bold">IoT Синхрондау белсенді емес</p>
+                  <p className="text-[10px] text-slate-500 font-mono max-w-sm mt-1 leading-relaxed">
+                    ThingSpeak арнасына физикалық велотренажерді тіркеп, сенсорлардың тікелей дерек пакеттерімен велосипедті қозғалту үшін жоғарыдағы «IoT ЖЕЛІСІН ҚОСУ» батырмасын басыңыз!
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {/* 4 Telemetry boxes */}
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                    
+                    {/* SPEED mapping display */}
+                    <div className="bg-slate-900/40 border border-slate-900 p-4 rounded-xl flex flex-col justify-between">
+                      <div>
+                        <span className="text-[9px] text-[#10b981] font-mono font-black uppercase tracking-widest block leading-3">ЖЫЛДАМДЫҚ</span>
+                        <span className="text-[8px] text-slate-500 font-mono font-bold block mt-0.5">FIELD 1 (SPEED)</span>
+                      </div>
+                      <div className="mt-3">
+                        <span className="text-2xl font-mono font-black text-white">
+                          {tsFeeds.length > 0 ? parseFloat(tsFeeds[tsFeeds.length - 1].field1 || '0').toFixed(1) : '------'}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono ml-1">ед</span>
+                      </div>
+                      <div className="mt-1.5 pt-1.5 border-t border-slate-900/60 flex justify-between items-center text-[9px] text-slate-500 font-mono">
+                        <span>Сәйкестік:</span>
+                        <span className="font-bold text-[#10b981]">
+                          ~ {tsFeeds.length > 0 ? Math.round(parseFloat(tsFeeds[tsFeeds.length - 1].field1 || '0') * tsSpeedMultiplier) : 0} RPM
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* DISTANCE mapping display */}
+                    <div className="bg-slate-900/40 border border-slate-900 p-4 rounded-xl flex flex-col justify-between">
+                      <div>
+                        <span className="text-[9px] text-emerald-400 font-mono font-black uppercase tracking-widest block leading-3">ҚАШЫҚТЫҚ</span>
+                        <span className="text-[8px] text-slate-500 font-mono font-bold block mt-0.5">FIELD 2 (DIST)</span>
+                      </div>
+                      <div className="mt-3">
+                        <span className="text-2xl font-mono font-black text-white">
+                          {tsFeeds.length > 0 ? parseFloat(tsFeeds[tsFeeds.length - 1].field2 || '0').toFixed(2) : '------'}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono ml-1">км</span>
+                      </div>
+                      <div className="mt-1.5 pt-1.5 border-t border-slate-900/60 flex justify-between items-center text-[9px] text-slate-500 font-mono">
+                        <span>Ортақтасу:</span>
+                        <span className="font-bold text-slate-400">
+                          {tsSyncMode === 'full' ? 'Қосулы (Full)' : 'Өшірулі'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* CALORIES mapping display */}
+                    <div className="bg-slate-900/40 border border-slate-900 p-4 rounded-xl flex flex-col justify-between">
+                      <div>
+                        <span className="text-[9px] text-rose-400 font-mono font-black uppercase tracking-widest block leading-3">КАЛОРИЯ</span>
+                        <span className="text-[8px] text-slate-500 font-mono font-bold block mt-0.5">FIELD 3 (KCAL)</span>
+                      </div>
+                      <div className="mt-3">
+                        <span className="text-2xl font-mono font-black text-white">
+                          {tsFeeds.length > 0 ? parseFloat(tsFeeds[tsFeeds.length - 1].field3 || '0').toFixed(0) : '------'}
+                        </span>
+                        <span className="text-[10px] text-slate-500 font-mono ml-1">ккал</span>
+                      </div>
+                      <div className="mt-1.5 pt-1.5 border-t border-slate-900/60 flex justify-between items-center text-[9px] text-slate-500 font-mono">
+                        <span>Күйі:</span>
+                        <span className="font-bold text-slate-400">Өлшеулі</span>
+                      </div>
+                    </div>
+
+                    {/* PULSES/PULSES mapping display */}
+                    <div className="bg-slate-900/40 border border-slate-900 p-4 rounded-xl flex flex-col justify-between">
+                      <div>
+                        <span className="text-[9px] text-cyan-400 font-mono font-black uppercase tracking-widest block leading-3">ЖҮРЕК ТҮРТПЕСІ</span>
+                        <span className="text-[8px] text-slate-500 font-mono font-bold block mt-0.5">FIELD 4 (PULSE)</span>
+                      </div>
+                      <div className="mt-3 flex items-center gap-1">
+                        <span className="text-2xl font-mono font-black text-white">
+                          {tsFeeds.length > 0 ? parseInt(tsFeeds[tsFeeds.length - 1].field4 || '0') : '------'}
+                        </span>
+                        <span className="text-[9px] text-rose-500 font-sans animate-pulse">❤️</span>
+                      </div>
+                      <div className="mt-1.5 pt-1.5 border-t border-slate-900/60 flex justify-between items-center text-[9px] text-slate-500 font-mono">
+                        <span>Сенсор:</span>
+                        <span className="font-bold text-cyan-400">Импульстік</span>
+                      </div>
+                    </div>
+
+                  </div>
+
+                  {/* Live Console Terminal log rows */}
+                  <div className="bg-slate-950 border border-slate-900 rounded-xl p-3.5 space-y-2">
+                    <div className="flex items-center justify-between border-b border-slate-900 pb-1.5">
+                      <span className="text-[9px] font-mono text-slate-500 font-bold block uppercase tracking-wide">
+                        🖥️ IoT МӘЛІМЕТТЕР ПАКЕТТЕРІ (Latest telemetry records)
+                      </span>
+                      <span className="text-[8px] text-emerald-400 font-mono">
+                        Соңғы синхрондау уақыты: {tsLastFetched || 'Күтілуде...'}
+                      </span>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left font-mono text-[10px] text-slate-400 font-bold">
+                        <thead>
+                          <tr className="text-slate-650 border-b border-slate-900 text-slate-500">
+                            <th className="py-1">ПАКЕТ ID</th>
+                            <th className="py-1">УАҚЫТЫ (ЖЕРГІЛІКТІ)</th>
+                            <th className="py-1 text-center text-white">F1 (SPEED)</th>
+                            <th className="py-1 text-center">F2 (DIST)</th>
+                            <th className="py-1 text-center text-rose-450 text-rose-400">F3 (KCAL)</th>
+                            <th className="py-1 text-center text-cyan-400">F4 (PULSE)</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {tsFeeds.length === 0 ? (
+                            <tr>
+                              <td colSpan={6} className="py-3 text-center text-slate-600 font-sans">
+                                Деректерді алу жүктелуде...
+                              </td>
+                            </tr>
+                          ) : (
+                            [...tsFeeds].reverse().map((feed) => (
+                              <tr key={feed.entry_id} className="border-b border-slate-900/40 hover:bg-slate-900/30 text-[10px]">
+                                <td className="py-1 text-slate-300">#{feed.entry_id}</td>
+                                <td className="py-1 text-slate-500">{new Date(feed.created_at).toLocaleTimeString()}</td>
+                                <td className="py-1 text-center text-white font-mono font-black">{parseFloat(feed.field1 || '0').toFixed(1)}</td>
+                                <td className="py-1 text-center font-mono">{parseFloat(feed.field2 || '0').toFixed(2)}</td>
+                                <td className="py-1 text-center text-rose-400 font-mono font-black">{parseFloat(feed.field3 || '0').toFixed(0)}</td>
+                                <td className="py-1 text-center text-cyan-400 font-mono">{feed.field4 || '0'}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    {tsErrorMessage && (
+                      <div className="bg-rose-500/10 border border-rose-500/30 text-rose-400 p-2.5 rounded-lg text-[10px] font-mono mt-1">
+                        <strong>Байланыс орнату қатесі:</strong> {tsErrorMessage}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+
+            </div>
+          </div>
         </section>
 
         {/* 4. SPORTS STATISTICS BOTTOM PANEL (статистика бөлімі төменге ауыстырылды) */}
